@@ -969,7 +969,11 @@ fun LauncherScreen() {
     var rootSize by remember { mutableStateOf(IntSize.Zero) }
     var locked by remember { mutableStateOf(true) }
     var control by remember { mutableStateOf(false) }
-    ScreenOffEffect { locked = true }
+    var lockNeedsCode by remember { mutableStateOf(true) }
+    ScreenOffEffect {
+        locked = true
+        lockNeedsCode = true
+    }
     val edgePx = with(density) { 36.dp.toPx() }
     // верхняя зона для жестов: строка состояния + 170dp
     val topZonePx = WindowInsets.statusBars.getTop(density) + with(density) { 170.dp.toPx() }
@@ -1050,8 +1054,12 @@ fun LauncherScreen() {
                             if (started) {
                                 c.consume()
                                 if (dy > need) {
-                                    if (down.position.x < size.width / 2f) locked = true
-                                    else control = true
+                                    if (down.position.x < size.width / 2f) {
+                                        lockNeedsCode = false
+                                        locked = true
+                                    } else {
+                                        control = true
+                                    }
                                     while (true) {
                                         val e2 = awaitPointerEvent(PointerEventPass.Initial)
                                         e2.changes.forEach { it.consume() }
@@ -1241,7 +1249,7 @@ fun LauncherScreen() {
                 WallpaperPicker(onClose = { st.wallpaperOpen = false })
             }
             if (control) ControlCenter(onClose = { control = false })
-            if (locked) LockCover(onUnlock = { locked = false })
+            if (locked) LockCover(requirePasscode = lockNeedsCode, onUnlock = { locked = false })
         }
     }
 }
