@@ -18,7 +18,6 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -146,6 +145,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        WallpaperState.load(this)
         setContent { LauncherScreen() }
     }
 }
@@ -164,6 +164,7 @@ class HomeState(
     var dragPos by mutableStateOf(Offset.Zero)
     var mergeTarget by mutableStateOf<String?>(null)
     var searchOpen by mutableStateOf(false)
+    var wallpaperOpen by mutableStateOf(false)
     var openFolderId by mutableStateOf<String?>(null)
     var currentPage = 0
 
@@ -424,27 +425,6 @@ fun launch(ctx: Context, app: AppItem) {
 }
 
 // ---------- Оформление ----------
-
-@Composable
-fun Wallpaper() {
-    Canvas(Modifier.fillMaxSize()) {
-        drawRect(
-            Brush.verticalGradient(
-                listOf(Color(0xFF0F1B4D), Color(0xFF5B2A86), Color(0xFFE5567A))
-            )
-        )
-        fun blob(color: Color, cx: Float, cy: Float, r: Float) {
-            val c = Offset(size.width * cx, size.height * cy)
-            drawCircle(
-                Brush.radialGradient(listOf(color, Color.Transparent), center = c, radius = r),
-                radius = r, center = c
-            )
-        }
-        blob(Color(0xFF4FC3F7).copy(alpha = 0.85f), 0.15f, 0.22f, size.width * 0.75f)
-        blob(Color(0xFFFFB74D).copy(alpha = 0.80f), 0.90f, 0.55f, size.width * 0.70f)
-        blob(Color(0xFF7C4DFF).copy(alpha = 0.80f), 0.30f, 0.90f, size.width * 0.80f)
-    }
-}
 
 @Composable
 fun GlassBox(
@@ -991,6 +971,8 @@ fun LauncherScreen() {
     var control by remember { mutableStateOf(false) }
     ScreenOffEffect { locked = true }
     val edgePx = with(density) { 36.dp.toPx() }
+    // верхняя зона для жестов: строка состояния + 170dp
+    val topZonePx = WindowInsets.statusBars.getTop(density) + with(density) { 170.dp.toPx() }
 
     val inf = rememberInfiniteTransition(label = "jiggle")
     val angle = inf.animateFloat(
@@ -1002,7 +984,6 @@ fun LauncherScreen() {
 
     SideEffect { st.currentPage = pager.currentPage }
 
-    // перелистывание страниц при перетаскивании к краю экрана
     val zone by remember {
         derivedStateOf {
             val x = st.dragPos.x
@@ -1039,20 +1020,90 @@ fun LauncherScreen() {
             Modifier
                 .fillMaxSize()
                 .onSizeChanged { rootSize = it }
+                // свайп вниз сверху: слева экран блокировки, справа пункт управления
+                .pointerInput(topZonePx) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown(
+                            requireUnconsumed = false,
+                            pass = PointerEventPass.Initial
+                        )
+                        if (locked || control || st.edit || st.searchOpen || st.wallpaperOpen ||
+                            st.openFolderId != null || group != null || down.position.y > topZonePx
+                        ) return@awaitEachGesture
+                        val slop = viewConfiguration.touchSlop
+                        val need = 80.dp.toPx()
+                        var started = false
+                        while (true) {
+                            val ev = awaitPointerEvent(PointerEventPass.Initial)
+                            val c = ev.changes.firstOrNull { it.id == down.id }
+                                ?: return@awaitEachGesture
+                            if (!c.pressed) return@awaitEachGesture
+                            val dx = c.position.x - down.position.x
+                            val dy = c.position.y - down.position.y
+                            if (!started) {
+                                if (dy > slop && dy > abs(dx)) {
+                                    started = true
+                                } else if (abs(dx) > slop || dy < -slop) {
+                                    return@awaitEachGesture
+                                }
+                            }
+                            if (started) {
+                                c.consume()
+                                if (dy > need) {
+                                    if (down.position.x < size.width / 2f) locked = true
+                                    else control = true
+                                    while (true) {
+                                        val e2 = awaitPointerEvent(PointerEventPass.Initial)
+                                        e2.changes.forEach { it.consume() }
+                                        if (e2.changes.none { it.pressed }) break
+                                    }
+                                    return@awaitEachGesture
+                                }
+                            }
+                        }
+                    }
+                }
+                // перетаскивание иконок и долгое нажатие на обои
                 .pointerInput(Unit) {
                     awaitEachGesture {
                         val down = awaitFirstDown(
                             requireUnconsumed = false,
                             pass = PointerEventPass.Initial
                         )
-                        if (locked || control || st.searchOpen || st.openFolderId != null ||
-                            pager.currentPage >= st.pageCount
+                        if (locked || control || st.searchOpen || st.wallpaperOpen ||
+                            st.openFolderId != null || pager.currentPage >= st.pageCount
                         ) return@awaitEachGesture
-                        val hitId = st.hitTest(down.position) ?: return@awaitEachGesture
                         val slop = viewConfiguration.touchSlop
+                        val hitId = st.hitTest(down.position)
+
+                        if (hitId == null) {
+                            if (st.edit) return@awaitEachGesture
+                            val held = withTimeoutOrNull<Unit>(
+                                viewConfiguration.longPressTimeoutMillis
+                            ) {
+                                while (true) {
+                                    val ev = awaitPointerEvent(PointerEventPass.Initial)
+                                    val c = ev.changes.firstOrNull { it.id == down.id }
+                                        ?: return@withTimeoutOrNull
+                                    if (!c.pressed) return@withTimeoutOrNull
+                                    if ((c.position - down.position).getDistance() > slop) {
+                                        return@withTimeoutOrNull
+                                    }
+                                }
+                            } == null
+                            if (held) {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                st.wallpaperOpen = true
+                                while (true) {
+                                    val ev = awaitPointerEvent(PointerEventPass.Initial)
+                                    ev.changes.forEach { it.consume() }
+                                    if (ev.changes.none { it.pressed }) break
+                                }
+                            }
+                            return@awaitEachGesture
+                        }
 
                         if (st.edit) {
-                            // в режиме правки тащим сразу, как только палец сдвинулся
                             while (true) {
                                 val ev = awaitPointerEvent(PointerEventPass.Initial)
                                 val c = ev.changes.firstOrNull { it.id == down.id }
@@ -1061,7 +1112,6 @@ fun LauncherScreen() {
                                 if ((c.position - down.position).getDistance() > slop) break
                             }
                         } else {
-                            // иначе ждём долгое нажатие
                             val timedOut = withTimeoutOrNull<Unit>(
                                 viewConfiguration.longPressTimeoutMillis
                             ) {
@@ -1187,34 +1237,8 @@ fun LauncherScreen() {
             if (st.searchOpen) {
                 SearchOverlay(apps, onClose = { st.searchOpen = false }, onLaunch = onLaunch)
             }
-
-            if (!st.edit && !locked && !control) {
-                Box(
-                    Modifier.align(Alignment.TopStart).statusBarsPadding()
-                        .fillMaxWidth(0.5f).height(44.dp)
-                        .pointerInput(Unit) {
-                            var a = 0f
-                            detectVerticalDragGestures(
-                                onDragStart = { a = 0f },
-                                onDragEnd = { if (a > 70f) locked = true },
-                                onDragCancel = { },
-                                onVerticalDrag = { _, dy -> a += dy }
-                            )
-                        }
-                )
-                Box(
-                    Modifier.align(Alignment.TopEnd).statusBarsPadding()
-                        .fillMaxWidth(0.5f).height(44.dp)
-                        .pointerInput(Unit) {
-                            var a = 0f
-                            detectVerticalDragGestures(
-                                onDragStart = { a = 0f },
-                                onDragEnd = { if (a > 70f) control = true },
-                                onDragCancel = { },
-                                onVerticalDrag = { _, dy -> a += dy }
-                            )
-                        }
-                )
+            if (st.wallpaperOpen) {
+                WallpaperPicker(onClose = { st.wallpaperOpen = false })
             }
             if (control) ControlCenter(onClose = { control = false })
             if (locked) LockCover(onUnlock = { locked = false })
