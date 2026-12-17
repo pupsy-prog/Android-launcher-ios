@@ -1,11 +1,15 @@
 package com.example.ioslauncher
 
+import android.app.Notification
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.hardware.camera2.CameraManager
 import android.provider.MediaStore
+import android.provider.Settings
+import android.service.notification.NotificationListenerService
+import android.service.notification.StatusBarNotification
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -14,6 +18,7 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -42,8 +47,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.app.NotificationManagerCompat
 import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -51,8 +58,76 @@ import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.sin
 
-// Код-пароль. Хотите другой, поменяйте цифры тут:
-const val DEFAULT_PASSCODE = "1234"
+// Код-пароль (6 цифр). Хотите другой, поменяйте тут:
+const val DEFAULT_PASSCODE = "676767"
+private val PASS_LEN = DEFAULT_PASSCODE.length
+
+// ---------- Уведомления ----------
+
+class NotifItem(
+    val key: String,
+    val pkg: String,
+    val app: String,
+    val title: String,
+    val text: String,
+    val time: Long
+)
+
+object Notifs {
+    var items by mutableStateOf<List<NotifItem>>(emptyList())
+}
+
+class NotifService : NotificationListenerService() {
+    override fun onListenerConnected() {
+        refresh()
+    }
+
+    override fun onNotificationPosted(sbn: StatusBarNotification?) {
+        refresh()
+    }
+
+    override fun onNotificationRemoved(sbn: StatusBarNotification?) {
+        refresh()
+    }
+
+    override fun onListenerDisconnected() {
+        Notifs.items = emptyList()
+    }
+
+    private fun refresh() {
+        val list: Array<StatusBarNotification> = try {
+            activeNotifications ?: emptyArray()
+        } catch (e: Exception) {
+            emptyArray()
+        }
+        val pm = packageManager
+        Notifs.items = list
+            .filter {
+                it.packageName != packageName &&
+                    (it.notification.flags and Notification.FLAG_GROUP_SUMMARY) == 0 &&
+                    !it.isOngoing
+            }
+            .sortedByDescending { it.postTime }
+            .mapNotNull { sbn ->
+                val ex = sbn.notification.extras
+                val title = ex.getCharSequence(Notification.EXTRA_TITLE)?.toString() ?: ""
+                val text = (ex.getCharSequence(Notification.EXTRA_BIG_TEXT)
+                    ?: ex.getCharSequence(Notification.EXTRA_TEXT))?.toString() ?: ""
+                if (title.isEmpty() && text.isEmpty()) {
+                    null
+                } else {
+                    val app = try {
+                        pm.getApplicationLabel(pm.getApplicationInfo(sbn.packageName, 0)).toString()
+                    } catch (e: Exception) {
+                        sbn.packageName
+                    }
+                    NotifItem(sbn.key, sbn.packageName, app, title, text, sbn.postTime)
+                }
+            }
+    }
+}
+
+// ---------- Плавающие иконки ----------
 
 private class FloatIcon(
     val x: Float, val y: Float, val s: Float, val rot: Float,
@@ -97,17 +172,140 @@ fun ScreenOffEffect(onOff: () -> Unit) {
     }
 }
 
+// requirePasscode = false: пускаем без кода (экран блокировки вызван свайпом вниз)
 @Composable
-fun LockCover(onUnlock: () -> Unit) {
+fun LockCover(requirePasscode: Boolean, onUnlock: () -> Unit) {
     var entering by remember { mutableStateOf(false) }
     BackHandler { if (entering) entering = false }
     Box(Modifier.fillMaxSize()) {
-        CoverScreen(onSwipeUp = { entering = true })
+        CoverScreen(onSwipeUp = { if (requirePasscode) entering = true else onUnlock() })
         if (entering) {
             PasscodeScreen(onSuccess = onUnlock, onCancel = { entering = false })
         }
     }
 }
+
+// ---------- Карточки уведомлений ----------
+
+@Composable
+private fun NotifCard(n: NotifItem) {
+    val ctx = LocalContext.current
+    val icon = remember(n.pkg) {
+        try {
+            renderIcon(ctx.packageManager.getApplicationIcon(n.pkg))
+        } catch (e: Exception) {
+            null
+        }
+    }
+    val time = remember(n.time) {
+        SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(n.time))
+    }
+    val shape = RoundedCornerShape(24.dp)
+    Row(
+        Modifier.fillMaxWidth().clip(shape)
+            .background(Color.White.copy(alpha = 0.20f))
+            .border(1.dp, Color.White.copy(alpha = 0.25f), shape)
+            .padding(12.dp),
+        verticalAlignment = Alignment.Top
+    ) {
+        if (icon != null) {
+            Image(
+                bitmap = icon,
+                contentDescription = null,
+                modifier = Modifier.size(38.dp).clip(Squircle)
+            )
+        } else {
+            Box(
+                Modifier.size(38.dp).clip(Squircle).background(Color.White.copy(alpha = 0.3f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(n.app.take(1).uppercase(), color = Color.White, fontSize = 18.sp)
+            }
+        }
+        Spacer(Modifier.width(10.dp))
+        Column(Modifier.weight(1f)) {
+            Text(
+                if (n.title.isNotEmpty()) n.title else n.app,
+                color = Color.White,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (n.text.isNotEmpty()) {
+                Text(
+                    n.text,
+                    color = Color.White.copy(alpha = 0.88f),
+                    fontSize = 14.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+        Spacer(Modifier.width(8.dp))
+        Text(time, color = Color.White.copy(alpha = 0.6f), fontSize = 12.sp)
+    }
+}
+
+@Composable
+private fun NotificationList() {
+    val ctx = LocalContext.current
+    val enabled by produceState(false) {
+        while (true) {
+            value = NotificationManagerCompat.getEnabledListenerPackages(ctx)
+                .contains(ctx.packageName)
+            delay(1500)
+        }
+    }
+    val items = Notifs.items
+    Column(
+        Modifier.fillMaxWidth().padding(horizontal = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        if (!enabled) {
+            val shape = RoundedCornerShape(24.dp)
+            Column(
+                Modifier.fillMaxWidth().clip(shape)
+                    .background(Color.White.copy(alpha = 0.20f))
+                    .border(1.dp, Color.White.copy(alpha = 0.25f), shape)
+                    .clickable {
+                        try {
+                            ctx.startActivity(
+                                Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
+                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            )
+                        } catch (e: Exception) {
+                        }
+                    }
+                    .padding(14.dp)
+            ) {
+                Text(
+                    "Включить уведомления",
+                    color = Color.White,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    "Нажмите и разрешите доступ для iOS Launcher",
+                    color = Color.White.copy(alpha = 0.8f),
+                    fontSize = 13.sp
+                )
+            }
+        } else {
+            items.take(4).forEach { NotifCard(it) }
+            if (items.size > 4) {
+                Text(
+                    "Ещё уведомлений: ${items.size - 4}",
+                    color = Color.White.copy(alpha = 0.7f),
+                    fontSize = 13.sp,
+                    modifier = Modifier.align(Alignment.CenterHorizontally)
+                )
+            }
+        }
+    }
+}
+
+// ---------- Обложка ----------
 
 @Composable
 private fun CoverScreen(onSwipeUp: () -> Unit) {
@@ -201,16 +399,18 @@ private fun CoverScreen(onSwipeUp: () -> Unit) {
         Box(
             Modifier.fillMaxSize().background(
                 Brush.verticalGradient(
-                    0.55f to Color.Transparent,
+                    0.45f to Color.Transparent,
                     1f to Color.Black.copy(alpha = 0.85f)
                 )
             )
         )
 
         Column(
-            Modifier.fillMaxWidth().statusBarsPadding().padding(top = 56.dp),
+            Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()
+                .padding(bottom = 16.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
+            Spacer(Modifier.height(56.dp))
             Text(
                 date,
                 color = Color.White.copy(alpha = 0.9f),
@@ -228,22 +428,20 @@ private fun CoverScreen(onSwipeUp: () -> Unit) {
                     shadow = Shadow(Color.Black.copy(alpha = 0.45f), Offset(0f, 6f), 14f)
                 )
             )
-        }
 
-        Column(
-            Modifier.align(Alignment.BottomCenter).fillMaxWidth()
-                .navigationBarsPadding().padding(bottom = 16.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
+            Spacer(Modifier.weight(1f))
+            NotificationList()
+            Spacer(Modifier.height(18.dp))
+
             Row(
-                Modifier.fillMaxWidth().padding(horizontal = 36.dp),
+                Modifier.fillMaxWidth().padding(horizontal = 40.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Box(
-                    Modifier.size(56.dp).clip(CircleShape)
-                        .background(if (torch) Color.White else Color.White.copy(alpha = 0.18f))
-                        .border(1.dp, Color.White.copy(alpha = 0.35f), CircleShape)
+                    Modifier.size(58.dp).clip(CircleShape)
+                        .background(if (torch) Color.White else Color.Black.copy(alpha = 0.35f))
+                        .border(1.dp, Color.White.copy(alpha = 0.25f), CircleShape)
                         .clickable {
                             try {
                                 val cm = ctx.getSystemService(Context.CAMERA_SERVICE) as CameraManager
@@ -254,7 +452,9 @@ private fun CoverScreen(onSwipeUp: () -> Unit) {
                             }
                         },
                     contentAlignment = Alignment.Center
-                ) { Text("🔦", fontSize = 22.sp) }
+                ) {
+                    Glyph(Ic.Torch, if (torch) Color.Black else Color.White, 26.dp)
+                }
 
                 Text(
                     "Свайпните вверх,\nчтобы открыть",
@@ -264,9 +464,9 @@ private fun CoverScreen(onSwipeUp: () -> Unit) {
                 )
 
                 Box(
-                    Modifier.size(56.dp).clip(CircleShape)
-                        .background(Color.White.copy(alpha = 0.18f))
-                        .border(1.dp, Color.White.copy(alpha = 0.35f), CircleShape)
+                    Modifier.size(58.dp).clip(CircleShape)
+                        .background(Color.Black.copy(alpha = 0.35f))
+                        .border(1.dp, Color.White.copy(alpha = 0.25f), CircleShape)
                         .clickable {
                             try {
                                 ctx.startActivity(
@@ -277,7 +477,9 @@ private fun CoverScreen(onSwipeUp: () -> Unit) {
                             }
                         },
                     contentAlignment = Alignment.Center
-                ) { Text("📷", fontSize = 22.sp) }
+                ) {
+                    Glyph(Ic.Camera, Color.White, 28.dp)
+                }
             }
             Spacer(Modifier.height(18.dp))
             Box(
@@ -287,6 +489,8 @@ private fun CoverScreen(onSwipeUp: () -> Unit) {
         }
     }
 }
+
+// ---------- Ввод пароля ----------
 
 @Composable
 private fun PadKey(label: String, sub: String, onClick: () -> Unit) {
@@ -312,7 +516,7 @@ private fun PasscodeScreen(onSuccess: () -> Unit, onCancel: () -> Unit) {
     val ok by rememberUpdatedState(onSuccess)
 
     LaunchedEffect(code) {
-        if (code.length == 4) {
+        if (code.length == PASS_LEN) {
             if (code == DEFAULT_PASSCODE) {
                 ok()
             } else {
@@ -344,8 +548,8 @@ private fun PasscodeScreen(onSuccess: () -> Unit, onCancel: () -> Unit) {
                 fontSize = 20.sp,
                 fontWeight = FontWeight.Medium
             )
-            Row(horizontalArrangement = Arrangement.spacedBy(18.dp)) {
-                repeat(4) { i ->
+            Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                repeat(PASS_LEN) { i ->
                     Box(
                         Modifier.size(14.dp).clip(CircleShape)
                             .background(if (i < code.length) Color.White else Color.Transparent)
@@ -360,13 +564,13 @@ private fun PasscodeScreen(onSuccess: () -> Unit, onCancel: () -> Unit) {
                 rows.forEach { row ->
                     Row(horizontalArrangement = Arrangement.spacedBy(24.dp)) {
                         row.forEach { (d, s) ->
-                            PadKey(d, s) { if (code.length < 4) code += d }
+                            PadKey(d, s) { if (code.length < PASS_LEN) code += d }
                         }
                     }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(24.dp)) {
                     Spacer(Modifier.size(78.dp))
-                    PadKey("0", "") { if (code.length < 4) code += "0" }
+                    PadKey("0", "") { if (code.length < PASS_LEN) code += "0" }
                     Spacer(Modifier.size(78.dp))
                 }
             }
